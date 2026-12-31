@@ -1,10 +1,12 @@
 ;==========================================================
-; main.asm - 8-bit PWM sine "pluck" on PD4 (TIM2_CH1)
+; main.asm - 8-bit PWM sine melody on PD4 (TIM2_CH1)
 ;
+; "London Bridge Is Falling Down" (traditional), looped.
 ; TIM4 interrupt at 8 kHz = sample rate.
 ; TIM2 PWM: 16 MHz / 256 = 62.5 kHz carrier, duty = sample (0..255).
 ; Sample = sine table[phase MSB], scaled by a decaying envelope.
-; A new note starts every second (envelope reset to 255).
+; Melody table entry (3 bytes): phase step MSB, LSB, length in eighths.
+; Step 0 = rest. Step = f * 65536 / 8000.
 ;
 ; Output filter: PD4 -> 1 kohm -> node (10 nF to GND) -> 1 uF -> amplifier.
 ;==========================================================
@@ -15,13 +17,14 @@
         .globl  _main
         .globl  _tim4_isr
 
-; step = f * 65536 / 8000; for 440 Hz: 3605 (440.06 Hz)
-PHASE_STEP = 3605
-NOTE_LEN   = 8000               ; samples per note (1 s)
+EIGHTH     = 2400               ; samples per eighth note (0.3 s)
+MELODY_LEN = 75                 ; bytes in melody table
 
         .area DATA
 _phase: .ds     2               ; 16-bit phase accumulator
-_tick:  .ds     2               ; samples since note start
+_step:  .ds     2               ; current phase step (0 = rest)
+_ncnt:  .ds     2               ; samples left in current note
+_mptr:  .ds     2               ; byte offset into melody table
 _env:   .ds     1               ; envelope 255..0
 _envdiv:.ds     1               ; envelope divider (0..15)
 _tmp:   .ds     1
@@ -34,9 +37,12 @@ _main::
         ; variables
         clrw    X
         ldw     _phase, X
-        ldw     _tick, X
+        ldw     _step, X
+        ldw     _mptr, X
+        incw    X
+        ldw     _ncnt, X                ; 1 -> first ISR loads note 0
+        clr     _env
         clr     _envdiv
-        mov     _env, #255
 
         ; PD4 = TIM2_CH1, push-pull
         bset    PD_DDR, #4
@@ -68,7 +74,7 @@ _tim4_isr::
 
         ; phase += step
         ldw     X, _phase
-        addw    X, #PHASE_STEP
+        addw    X, _step
         ldw     _phase, X
 
         ; A = sine[phase MSB]
@@ -104,16 +110,72 @@ _tim4_isr::
         dec     A
         ld      _env, A
 no_dec:
-        ; new note every NOTE_LEN samples
-        ldw     X, _tick
-        incw    X
-        cpw     X, #NOTE_LEN
+        ; next note when the current one has run out
+        ldw     X, _ncnt
+        decw    X
+        ldw     _ncnt, X
+        jrne    done
+        call    next_note
+done:
+        iret
+
+; Load the next melody entry: step, length, envelope. Uses A, X, Y.
+next_note:
+        ldw     X, _mptr
+        ld      A, (_melody, X)
+        ld      _step, A
+        ld      A, (_melody+1, X)
+        ld      _step+1, A
+        ld      A, _step
+        or      A, _step+1
+        jrne    voiced
+        clr     _env                    ; rest
+        jra     len
+voiced:
+        mov     _env, #255
+len:
+        ld      A, (_melody+2, X)       ; length in eighths (>= 1)
+        ldw     Y, #0
+mul_loop:
+        addw    Y, #EIGHTH
+        dec     A
+        jrne    mul_loop
+        ldw     _ncnt, Y
+
+        addw    X, #3                   ; advance, wrap at the end
+        cpw     X, #MELODY_LEN
         jrult   keep
         clrw    X
-        mov     _env, #255
 keep:
-        ldw     _tick, X
-        iret
+        ldw     _mptr, X
+        ret
+
+_melody:
+        .db     0x0C, 0x8B, 3              ; G 3
+        .db     0x0E, 0x14, 1              ; A 1
+        .db     0x0C, 0x8B, 2              ; G 2
+        .db     0x0B, 0x2D, 2              ; F 2
+        .db     0x0A, 0x8C, 2              ; E 2
+        .db     0x0B, 0x2D, 2              ; F 2
+        .db     0x0C, 0x8B, 4              ; G 4
+        .db     0x09, 0x66, 2              ; D 2
+        .db     0x0A, 0x8C, 2              ; E 2
+        .db     0x0B, 0x2D, 4              ; F 4
+        .db     0x0A, 0x8C, 2              ; E 2
+        .db     0x0B, 0x2D, 2              ; F 2
+        .db     0x0C, 0x8B, 4              ; G 4
+        .db     0x0C, 0x8B, 3              ; G 3
+        .db     0x0E, 0x14, 1              ; A 1
+        .db     0x0C, 0x8B, 2              ; G 2
+        .db     0x0B, 0x2D, 2              ; F 2
+        .db     0x0A, 0x8C, 2              ; E 2
+        .db     0x0B, 0x2D, 2              ; F 2
+        .db     0x0C, 0x8B, 4              ; G 4
+        .db     0x09, 0x66, 2              ; D 2
+        .db     0x0C, 0x8B, 2              ; G 2
+        .db     0x0A, 0x8C, 2              ; E 2
+        .db     0x08, 0x5F, 4              ; C 4
+        .db     0x00, 0x00, 4              ; rest 4
 
 ; 256-point sine, unsigned 8-bit, centre 128
 _sine:
