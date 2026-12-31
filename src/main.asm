@@ -4,7 +4,8 @@
 ; "London Bridge Is Falling Down" (traditional), looped.
 ; TIM4 interrupt at 8 kHz = sample rate.
 ; TIM2 PWM: 16 MHz / 256 = 62.5 kHz carrier, duty = sample (0..255).
-; Sample = sine table[phase MSB], scaled by a decaying envelope.
+; Sample = waveform(phase MSB), scaled by a decaying envelope.
+; Each pass of the melody uses the next waveform: sine, triangle, saw, square.
 ; Melody table entry (3 bytes): phase step MSB, LSB, length in eighths.
 ; Step 0 = rest. Step = f * 65536 / 8000.
 ;
@@ -28,6 +29,7 @@ _mptr:  .ds     2               ; byte offset into melody table
 _env:   .ds     1               ; envelope 255..0
 _envdiv:.ds     1               ; envelope divider (0..15)
 _tmp:   .ds     1
+_wave:  .ds     1               ; 0 sine, 1 triangle, 2 saw, 3 square
 
         .area CODE
 
@@ -43,6 +45,7 @@ _main::
         ldw     _ncnt, X                ; 1 -> first ISR loads note 0
         clr     _env
         clr     _envdiv
+        clr     _wave
 
         ; PD4 = TIM2_CH1, push-pull
         bset    PD_DDR, #4
@@ -77,14 +80,42 @@ _tim4_isr::
         addw    X, _step
         ldw     _phase, X
 
-        ; A = sine[phase MSB]
+        ; A = waveform(phase MSB), selected by _wave: 0 sine, 1 triangle, 2 saw, 3 square
+        ld      A, _wave
+        jreq    w_sine
+        dec     A
+        jreq    w_tri
+        dec     A
+        jreq    w_saw
+        ; square (soft: 0x40 / 0xC0)
+        ld      A, _phase
+        and     A, #0x80
+        jreq    sq_lo
+        ld      A, #0xC0
+        jra     w_done
+sq_lo:
+        ld      A, #0x40
+        jra     w_done
+w_sine:
         ld      A, _phase
         clrw    X
         ld      XL, A
         ld      A, (_sine, X)
+        jra     w_done
+w_tri:
+        ld      A, _phase
+        jrpl    tri_up
+        cpl     A
+tri_up:
+        sll     A                       ; 0..254
+        jra     w_done
+w_saw:
+        ld      A, _phase
+w_done:
 
         ; X = A * env, take the high byte
-        ld      XL, A                   ; XH is still 0
+        clrw    X
+        ld      XL, A
         ld      A, _env
         mul     X, A
         ld      A, XH
@@ -146,6 +177,10 @@ mul_loop:
         cpw     X, #MELODY_LEN
         jrult   keep
         clrw    X
+        ld      A, _wave                ; next pass, next waveform
+        inc     A
+        and     A, #3
+        ld      _wave, A
 keep:
         ldw     _mptr, X
         ret
