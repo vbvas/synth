@@ -7,9 +7,9 @@
 
         .globl  _main
 
-        .area HOME
+        .area CODE
 
-reset:
+reset::
 
         ;--------------------------------------------------
         ; Initialize Stack Pointer

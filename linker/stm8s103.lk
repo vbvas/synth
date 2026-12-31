@@ -1,0 +1,9 @@
+-mjwx
+-i build/synth.ihx
+-b HOME = 0x8000
+-b CODE = 0x8080
+-b DATA = 0x0000
+src/vectors.rel
+src/startup.rel
+src/main.rel
+-e
