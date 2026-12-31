@@ -1,8 +1,12 @@
 ;==========================================================
-; main.asm - first template: 440 Hz square wave on PC5
-; TIM4 interrupt at 8 kHz, 16-bit phase accumulator.
-; PC5 is push-pull (PB4/PB5 are true open-drain on this chip).
-; To change the pin, edit the three AUDIO_* lines below.
+; main.asm - 8-bit PWM sine "pluck" on PD4 (TIM2_CH1)
+;
+; TIM4 interrupt at 8 kHz = sample rate.
+; TIM2 PWM: 16 MHz / 256 = 62.5 kHz carrier, duty = sample (0..255).
+; Sample = sine table[phase MSB], scaled by a decaying envelope.
+; A new note starts every second (envelope reset to 255).
+;
+; Output filter: PD4 -> 1 kohm -> node (10 nF to GND) -> 1 uF -> amplifier.
 ;==========================================================
 
         .module main
@@ -11,45 +15,121 @@
         .globl  _main
         .globl  _tim4_isr
 
-AUDIO_ODR = PC_ODR
-AUDIO_DDR = PC_DDR
-AUDIO_CR1 = PC_CR1
-AUDIO_BIT = 5
-
 ; step = f * 65536 / 8000; for 440 Hz: 3605 (440.06 Hz)
 PHASE_STEP = 3605
+NOTE_LEN   = 8000               ; samples per note (1 s)
 
         .area DATA
-_phase:
-        .ds     2
+_phase: .ds     2               ; 16-bit phase accumulator
+_tick:  .ds     2               ; samples since note start
+_env:   .ds     1               ; envelope 255..0
+_envdiv:.ds     1               ; envelope divider (0..15)
+_tmp:   .ds     1
 
         .area CODE
 
 _main::
         clr     CLK_CKDIVR              ; HSI 16 MHz, no dividers
 
-        bset    AUDIO_DDR, #AUDIO_BIT   ; output
-        bset    AUDIO_CR1, #AUDIO_BIT   ; push-pull
+        ; variables
+        clrw    X
+        ldw     _phase, X
+        ldw     _tick, X
+        clr     _envdiv
+        mov     _env, #255
 
-        mov     TIM4_PSCR, #4           ; 16 MHz / 2^4 = 1 MHz
-        mov     TIM4_ARR,  #124         ; 1 MHz / 125 = 8 kHz
-        mov     TIM4_IER,  #0x01        ; update interrupt
-        mov     TIM4_CR1,  #0x01        ; start
+        ; PD4 = TIM2_CH1, push-pull
+        bset    PD_DDR, #4
+        bset    PD_CR1, #4
 
-        rim                             ; enable interrupts
+        ; TIM2: PWM mode 1 on CH1, period 256 ticks of 16 MHz
+        mov     TIM2_PSCR, #0
+        mov     TIM2_ARRH, #0
+        mov     TIM2_ARRL, #255
+        clr     TIM2_CCR1H
+        mov     TIM2_CCR1L, #128
+        mov     TIM2_CCMR1, #0x68       ; OC1M = 110 (PWM1), OC1PE = 1
+        mov     TIM2_CCER1, #0x01       ; CC1E = 1, active high
+        mov     TIM2_CR1,  #0x01        ; start
+
+        ; TIM4: 16 MHz / 2^4 = 1 MHz, ARR = 124 -> 8 kHz
+        mov     TIM4_PSCR, #4
+        mov     TIM4_ARR,  #124
+        mov     TIM4_IER,  #0x01
+        mov     TIM4_CR1,  #0x01
+
+        rim
 idle:
         wfi
         jra     idle
 
 _tim4_isr::
         bres    TIM4_SR, #0             ; clear UIF
+
+        ; phase += step
         ldw     X, _phase
         addw    X, #PHASE_STEP
         ldw     _phase, X
-        tnzw    X                       ; N = bit 15
-        jrmi    high
-        bres    AUDIO_ODR, #AUDIO_BIT
+
+        ; A = sine[phase MSB]
+        ld      A, _phase
+        clrw    X
+        ld      XL, A
+        ld      A, (_sine, X)
+
+        ; X = A * env, take the high byte
+        ld      XL, A                   ; XH is still 0
+        ld      A, _env
+        mul     X, A
+        ld      A, XH
+        ld      _tmp, A
+
+        ; sample = hi + (255 - env) / 2  (centres the wave as env falls)
+        ld      A, #255
+        sub     A, _env
+        srl     A
+        add     A, _tmp
+
+        clr     TIM2_CCR1H
+        ld      TIM2_CCR1L, A
+
+        ; envelope: minus 1 every 16 samples
+        ld      A, _envdiv
+        inc     A
+        and     A, #0x0F
+        ld      _envdiv, A
+        jrne    no_dec
+        ld      A, _env
+        jreq    no_dec
+        dec     A
+        ld      _env, A
+no_dec:
+        ; new note every NOTE_LEN samples
+        ldw     X, _tick
+        incw    X
+        cpw     X, #NOTE_LEN
+        jrult   keep
+        clrw    X
+        mov     _env, #255
+keep:
+        ldw     _tick, X
         iret
-high:
-        bset    AUDIO_ODR, #AUDIO_BIT
-        iret
+
+; 256-point sine, unsigned 8-bit, centre 128
+_sine:
+        .db     0x80, 0x83, 0x86, 0x89, 0x8C, 0x8F, 0x92, 0x95, 0x98, 0x9B, 0x9E, 0xA2, 0xA5, 0xA7, 0xAA, 0xAD
+        .db     0xB0, 0xB3, 0xB6, 0xB9, 0xBC, 0xBE, 0xC1, 0xC4, 0xC6, 0xC9, 0xCB, 0xCE, 0xD0, 0xD3, 0xD5, 0xD7
+        .db     0xDA, 0xDC, 0xDE, 0xE0, 0xE2, 0xE4, 0xE6, 0xE8, 0xEA, 0xEB, 0xED, 0xEE, 0xF0, 0xF1, 0xF3, 0xF4
+        .db     0xF5, 0xF6, 0xF8, 0xF9, 0xFA, 0xFA, 0xFB, 0xFC, 0xFD, 0xFD, 0xFE, 0xFE, 0xFE, 0xFF, 0xFF, 0xFF
+        .db     0xFF, 0xFF, 0xFF, 0xFF, 0xFE, 0xFE, 0xFE, 0xFD, 0xFD, 0xFC, 0xFB, 0xFA, 0xFA, 0xF9, 0xF8, 0xF6
+        .db     0xF5, 0xF4, 0xF3, 0xF1, 0xF0, 0xEE, 0xED, 0xEB, 0xEA, 0xE8, 0xE6, 0xE4, 0xE2, 0xE0, 0xDE, 0xDC
+        .db     0xDA, 0xD7, 0xD5, 0xD3, 0xD0, 0xCE, 0xCB, 0xC9, 0xC6, 0xC4, 0xC1, 0xBE, 0xBC, 0xB9, 0xB6, 0xB3
+        .db     0xB0, 0xAD, 0xAA, 0xA7, 0xA5, 0xA2, 0x9E, 0x9B, 0x98, 0x95, 0x92, 0x8F, 0x8C, 0x89, 0x86, 0x83
+        .db     0x80, 0x7C, 0x79, 0x76, 0x73, 0x70, 0x6D, 0x6A, 0x67, 0x64, 0x61, 0x5D, 0x5A, 0x58, 0x55, 0x52
+        .db     0x4F, 0x4C, 0x49, 0x46, 0x43, 0x41, 0x3E, 0x3B, 0x39, 0x36, 0x34, 0x31, 0x2F, 0x2C, 0x2A, 0x28
+        .db     0x25, 0x23, 0x21, 0x1F, 0x1D, 0x1B, 0x19, 0x17, 0x15, 0x14, 0x12, 0x11, 0x0F, 0x0E, 0x0C, 0x0B
+        .db     0x0A, 0x09, 0x07, 0x06, 0x05, 0x05, 0x04, 0x03, 0x02, 0x02, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00
+        .db     0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x02, 0x02, 0x03, 0x04, 0x05, 0x05, 0x06, 0x07, 0x09
+        .db     0x0A, 0x0B, 0x0C, 0x0E, 0x0F, 0x11, 0x12, 0x14, 0x15, 0x17, 0x19, 0x1B, 0x1D, 0x1F, 0x21, 0x23
+        .db     0x25, 0x28, 0x2A, 0x2C, 0x2F, 0x31, 0x34, 0x36, 0x39, 0x3B, 0x3E, 0x41, 0x43, 0x46, 0x49, 0x4C
+        .db     0x4F, 0x52, 0x55, 0x58, 0x5A, 0x5D, 0x61, 0x64, 0x67, 0x6A, 0x6D, 0x70, 0x73, 0x76, 0x79, 0x7C
