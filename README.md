@@ -2,7 +2,8 @@
 
 Bare-metal STM8S103F3P6 synth template (sdasstm8, no C runtime).
 
-    make          # build/synth.hex
+    make              # build/synth.hex, default app: bytebeat
+    make APP=melody   # London Bridge melody with 4 waveforms
     make flash    # stm8flash + ST-Link V2
     make clean
 
