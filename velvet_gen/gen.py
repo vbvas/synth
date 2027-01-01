@@ -6,6 +6,8 @@ TPR = 19                    # ticks per eighth (tick = fs/256 = 63 Hz)
 
 envs = {
  'zero':  [0],
+ 'laser': [6]*16+[5]*12+[4]*10+[3]*4+[0],
+ 'kick':  [7,7,6,5,4,3,2,1,0],
  'pluck': [7,7,6,6,6,5,5,5,4,4,4,4,3,3,3,3,3,2,2,2,2,2,2,1,1,1,1,1,1,1,0],
  'bass':  [6]*4+[5]*6+[4]*6+[3]*8+[2]*8+[1]*8+[0],
  'hat':   [220,140,80,0],
@@ -18,30 +20,39 @@ env_txt = "\n".join(lines)
 assert o < 256
 
 S = 'S'
-def row(units, hat=False, c1=None, c2=None): return dict(len=units*TPR, hat=hat, c1=c1, c2=c2)
-def bar1(b): return [row(3,True,'G',b), row(1,False,'A'), row(2,True,'G'), row(2,False,'F')]
-def bar2(b): return [row(2,True,'E',b), row(2,False,'F'), row(4,True,'G')]
-def bar3(b): return [row(2,True,'D',b), row(2,False,'E'), row(4,True,'F')]
-rows  = bar1('C3')+bar2('C3')+bar3('G2')+bar2('C3')+bar1('C3')+bar2('C3')
-rows += [row(2,True,'D','G2'), row(2,False,'G'), row(2,True,'E','C3'), row(4,False,'C'), row(4,False,S)]
+def row(units, hat=False, c1=None, c2=None, c3=None, s1=0, s2=0, s3=0):
+    return dict(len=units*TPR, hat=hat, c1=c1, c2=c2, c3=c3, sl=(s1,s2,s3))
+def m(n): return ('pluck', N[n])
+def bass(n): return ('bass', N[n])
+KICK = ('kick', 150.0)       # start pitch; slide -3 per 16 samples -> ~45 Hz
+def bar1(b): return [row(3,True,m('G'),bass(b),KICK,s3=-3), row(1,False,m('A')), row(2,True,m('G')), row(2,False,m('F'))]
+def bar2(b): return [row(2,True,m('E'),bass(b),KICK,s3=-3), row(2,False,m('F')), row(4,True,m('G'))]
+def bar3(b): return [row(2,True,m('D'),bass(b),KICK,s3=-3), row(2,False,m('E')), row(4,True,m('F'))]
+rows  = [row(2,False,('laser',2200.0),s1=-13)]
+rows += bar1('C3')+bar2('C3')+bar3('G2')+bar2('C3')+bar1('C3')+bar2('C3')
+rows += [row(2,True,m('D'),bass('G2'),KICK,s3=-3), row(2,False,m('G')), row(2,True,m('E'),bass('C3'),KICK,s3=-3), row(4,False,m('C')), row(4,False,('zero',0.0))]
 
 def fdb(f): s = step(f); return "0x%02X, 0x%02X"%(s>>8, s&255)
 out=[]
+def w16(v): v&=0xFFFF; return "0x%02X, 0x%02X"%(v>>8, v&255)
 for r in rows:
-    flags = (1 if r['hat'] else 0) | (2 if r['c1'] else 0) | (4 if r['c2'] else 0)
+    anysl = any(r['sl'])
+    flags = (1 if r['hat'] else 0)|(2 if r['c1'] else 0)|(4 if r['c2'] else 0)|(8 if r['c3'] else 0)|(0x10 if anysl else 0)
     d = ["        .db     %d, 0x%02X"%(r['len'], flags)]
     if r['hat']: d.append("        .db     %d"%off['hat'])
-    if r['c1']:
-        if r['c1']==S: d.append("        .db     %d, 0x00, 0x00"%off['zero'])
-        else: d.append("        .db     %d, %s"%(off['pluck'], fdb(N[r['c1']])))
-    if r['c2']: d.append("        .db     %d, %s"%(off['bass'], fdb(N[r['c2']])))
+    for i,c in enumerate((r['c1'],r['c2'],r['c3'])):
+        if not c: continue
+        env,f = c
+        line = "        .db     %d, %s"%(off[env], w16(step(f) if f else 0))
+        if anysl: line += ", "+w16(r['sl'][i])
+        d.append(line)
     out.append("\n".join(d))
 pattern_txt = "\n".join(out)+"\n        .db     0                       ; end: loop"
 tpl=open(__import__('os').path.join(__import__('os').path.dirname(__file__),'template.asm')).read()
 open(__import__('os').path.join(__import__('os').path.dirname(__file__),'..','src','velvet.asm'),'w').write(tpl.replace('@@ENVS@@',env_txt).replace('@@PATTERN@@',pattern_txt))
 
 # ---- Python model of the engine (same arithmetic) ----
-fd=[0,0,0]; ph=[0,0,0]; vol=[0,0,0]; envp=[0,0,0]; enp=0; ndens=0; nacc=0; nval=0; rnd=1
+fd=[0,0,0]; sl=[0,0,0]; ph=[0,0,0]; vol=[0,0,0]; envp=[0,0,0]; enp=0; ndens=0; nacc=0; nval=0; rnd=1
 envbytes=[]
 for v in envs.values(): envbytes+=v
 pp=0; rowcnt=1; tickdiv=255
@@ -52,9 +63,9 @@ def do_tick():
         if pp>=len(rows): pp=0
         r=rows[pp]; pp+=1; rowcnt=r['len']
         if r['hat']: enp=off['hat']
-        if r['c1']:
-            envp[0]=off['zero'] if r['c1']==S else off['pluck']; fd[0]=0 if r['c1']==S else step(N[r['c1']])
-        if r['c2']: envp[1]=off['bass']; fd[1]=step(N[r['c2']])
+        for i,c in enumerate((r['c1'],r['c2'],r['c3'])):
+            if not c: continue
+            envp[i]=off[c[0]]; fd[i]=step(c[1]) if c[1] else 0; sl[i]=r['sl'][i]&0xFFFF
     for i in range(3):
         b=envbytes[envp[i]]
         if b==0: vol[i]=0
@@ -77,8 +88,10 @@ for n in range(total):
     a=(a+nval)&255
     samples.append(a); mn=min(mn,a); mx=max(mx,a)
     tickdiv=(tickdiv+1)&255
+    if tickdiv&15==0:
+        for i in range(3): fd[i]=(fd[i]+sl[i])&0xFFFF
     if tickdiv==0: do_tick()
-print("rows",len(rows),"env bytes",o,"sample range",mn,mx,"loop length s",sum(r['len'] for r in rows)/ (FS/256))
+print("rows",len(rows),"env bytes",o,"sample range",mn,mx,"loop length s",round(sum(r['len'] for r in rows)/(FS/256),1))
 with wave.open('velvet_preview.wav','wb') as w:
     w.setnchannels(1); w.setsampwidth(1); w.setframerate(int(round(FS)))
     w.writeframes(bytes(samples))
